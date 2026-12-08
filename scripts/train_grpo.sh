@@ -8,16 +8,23 @@ cd "${REPO_ROOT}"
 BACKEND="verl"
 SANITY_OVERFIT=false
 DRY_RUN=false
+PROBE_BUDGET=""
+MAX_TURNS=""
+SKIP_LOSS_MASK_CHECK=false
 
 usage() {
   cat <<'EOF'
 Usage: ./scripts/train_grpo.sh [OPTIONS]
 
-Launch multi-turn GRPO training for Bytecode Archaeology on 1x A100 80GB.
+Launch multi-turn (or static B=0) GRPO training for Bytecode Archaeology on 1x A100 80GB.
 
 Options:
   --backend <verl|prime>   RL training backend (default: verl)
+  --probe-budget <N>       Override per-episode dynamic probe budget (supports 0)
+  --max-turns <N>          Override max interaction turns per episode (>= 1)
+  --static-only            Run static-only baseline (--probe-budget 0 --max-turns 1)
   --sanity-overfit         Run 20-step 64-task Tier-0 overfit sanity check
+  --skip-loss-mask-check   Skip pre-training scripts/verify_loss_mask.py gate
   --dry-run                Print resolved setup and command without executing
   -h, --help               Show this help message and exit
 EOF
@@ -37,8 +44,41 @@ while [[ $# -gt 0 ]]; do
       BACKEND="${1#*=}"
       shift
       ;;
+    --probe-budget)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --probe-budget requires a non-negative integer" >&2
+        exit 1
+      fi
+      PROBE_BUDGET="$2"
+      shift 2
+      ;;
+    --probe-budget=*)
+      PROBE_BUDGET="${1#*=}"
+      shift
+      ;;
+    --max-turns)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --max-turns requires an integer >= 1" >&2
+        exit 1
+      fi
+      MAX_TURNS="$2"
+      shift 2
+      ;;
+    --max-turns=*)
+      MAX_TURNS="${1#*=}"
+      shift
+      ;;
+    --static-only)
+      PROBE_BUDGET="0"
+      MAX_TURNS="1"
+      shift
+      ;;
     --sanity-overfit)
       SANITY_OVERFIT=true
+      shift
+      ;;
+    --skip-loss-mask-check)
+      SKIP_LOSS_MASK_CHECK=true
       shift
       ;;
     --dry-run)
@@ -62,6 +102,16 @@ if [[ "${BACKEND}" != "verl" && "${BACKEND}" != "prime" ]]; then
   exit 1
 fi
 
+if [[ -n "${PROBE_BUDGET}" ]] && ! [[ "${PROBE_BUDGET}" =~ ^[0-9]+$ ]]; then
+  echo "Error: Invalid --probe-budget '${PROBE_BUDGET}'. Expected a non-negative integer." >&2
+  exit 1
+fi
+
+if [[ -n "${MAX_TURNS}" ]] && { ! [[ "${MAX_TURNS}" =~ ^[0-9]+$ ]] || [[ "${MAX_TURNS}" -lt 1 ]]; }; then
+  echo "Error: Invalid --max-turns '${MAX_TURNS}'. Expected an integer >= 1." >&2
+  exit 1
+fi
+
 if [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
   PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
 elif command -v python3 >/dev/null 2>&1; then
@@ -78,9 +128,31 @@ else
   BUILD_DATASETS_CMD=("${PYTHON_BIN}" "-m" "bytecode_arch.eval.build_datasets")
 fi
 
+IS_STATIC=false
+if [[ "${PROBE_BUDGET}" == "0" && "${MAX_TURNS}" == "1" ]]; then
+  IS_STATIC=true
+fi
+
 DATA_DIR="${REPO_ROOT}/data"
 EVAL_FILE="${DATA_DIR}/eval_suite_400.jsonl"
-OVERFIT_FILE="${DATA_DIR}/train_tier0_overfit64.jsonl"
+VERL_TRAIN_CHECK="${DATA_DIR}/verl/train_easy.jsonl"
+VERL_STATIC_EVAL_CHECK="${DATA_DIR}/verl_static/eval_suite_400.jsonl"
+
+if [[ "${BACKEND}" == "verl" ]]; then
+  if [[ "${IS_STATIC}" == true ]]; then
+    OVERFIT_SRC="${DATA_DIR}/verl_static/train_easy.jsonl"
+    OVERFIT_FILE="${DATA_DIR}/verl_static/train_tier0_overfit64.jsonl"
+    OVERFIT_REL="data/verl_static/train_tier0_overfit64.jsonl"
+  else
+    OVERFIT_SRC="${DATA_DIR}/verl/train_easy.jsonl"
+    OVERFIT_FILE="${DATA_DIR}/verl/train_tier0_overfit64.jsonl"
+    OVERFIT_REL="data/verl/train_tier0_overfit64.jsonl"
+  fi
+else
+  OVERFIT_SRC="${DATA_DIR}/train_easy.jsonl"
+  OVERFIT_FILE="${DATA_DIR}/train_tier0_overfit64.jsonl"
+  OVERFIT_REL="data/train_tier0_overfit64.jsonl"
+fi
 
 has_train_datasets() {
   shopt -s nullglob
@@ -91,7 +163,7 @@ has_train_datasets() {
 
 ensure_datasets() {
   local need_build=false
-  if ! has_train_datasets || [[ ! -f "${EVAL_FILE}" ]]; then
+  if ! has_train_datasets || [[ ! -f "${EVAL_FILE}" ]] || [[ ! -f "${VERL_TRAIN_CHECK}" ]] || [[ ! -f "${VERL_STATIC_EVAL_CHECK}" ]]; then
     need_build=true
   fi
 
@@ -115,13 +187,14 @@ ensure_datasets() {
   if [[ "${SANITY_OVERFIT}" == true && ! -f "${OVERFIT_FILE}" ]]; then
     if [[ "${DRY_RUN}" == true ]]; then
       echo "[dry-run] Sanity overfit file missing; would slice 64 Tier-0 tasks:"
-      echo "  head -n 64 ${DATA_DIR}/train_easy.jsonl > ${OVERFIT_FILE}"
+      echo "  head -n 64 ${OVERFIT_SRC} > ${OVERFIT_FILE}"
     else
-      if [[ ! -f "${DATA_DIR}/train_easy.jsonl" ]]; then
-        echo "Error: Expected Tier-0 dataset at ${DATA_DIR}/train_easy.jsonl." >&2
+      if [[ ! -f "${OVERFIT_SRC}" ]]; then
+        echo "Error: Expected Tier-0 dataset at ${OVERFIT_SRC}." >&2
         exit 1
       fi
-      head -n 64 "${DATA_DIR}/train_easy.jsonl" > "${OVERFIT_FILE}"
+      mkdir -p "$(dirname "${OVERFIT_FILE}")"
+      head -n 64 "${OVERFIT_SRC}" > "${OVERFIT_FILE}"
     fi
   fi
 }
@@ -144,19 +217,41 @@ check_gpu() {
 ensure_datasets
 
 if [[ "${BACKEND}" == "verl" ]]; then
-  CONFIG_PATH="${REPO_ROOT}/configs/grpo_qwen3_4b_verl.yaml"
+  if [[ "${IS_STATIC}" == true ]]; then
+    CONFIG_NAME="grpo_qwen3_4b_verl_static"
+    CONFIG_PATH="${REPO_ROOT}/configs/grpo_qwen3_4b_verl_static.yaml"
+    SANITY_EXP_NAME="grpo_qwen3_4b_static_sanity_overfit64"
+  else
+    CONFIG_NAME="grpo_qwen3_4b_verl"
+    CONFIG_PATH="${REPO_ROOT}/configs/grpo_qwen3_4b_verl.yaml"
+    SANITY_EXP_NAME="grpo_qwen3_4b_sanity_overfit64"
+  fi
+
   CMD=(
     "${PYTHON_BIN}" -m verl.trainer.main_ppo
     --config-path "${REPO_ROOT}/configs"
-    --config-name grpo_qwen3_4b_verl
+    --config-name "${CONFIG_NAME}"
   )
+
+  if [[ "${IS_STATIC}" != true ]]; then
+    if [[ -n "${PROBE_BUDGET}" ]]; then
+      CMD+=("++actor_rollout_ref.rollout.multi_turn.interaction_kwargs.probe_budget_override=${PROBE_BUDGET}")
+    fi
+    if [[ -n "${MAX_TURNS}" ]]; then
+      CMD+=(
+        "actor_rollout_ref.rollout.multi_turn.max_turns=${MAX_TURNS}"
+        "++actor_rollout_ref.rollout.multi_turn.interaction_kwargs.max_turns_override=${MAX_TURNS}"
+      )
+    fi
+  fi
+
   if [[ "${SANITY_OVERFIT}" == true ]]; then
     CMD+=(
       "trainer.total_training_steps=20"
       "trainer.save_freq=10"
       "trainer.test_freq=5"
-      "trainer.experiment_name=grpo_qwen3_4b_sanity_overfit64"
-      "data.train_files=[\"data/train_tier0_overfit64.jsonl\"]"
+      "trainer.experiment_name=${SANITY_EXP_NAME}"
+      "data.train_files=[\"${OVERFIT_REL}\"]"
       "curriculum.enabled=false"
     )
   fi
@@ -169,19 +264,34 @@ else
   else
     PRIME_BIN="prime-rl"
   fi
+
   CMD=(
     "${PRIME_BIN}"
     --config "${CONFIG_PATH}"
   )
+
+  if [[ -n "${PROBE_BUDGET}" ]]; then
+    CMD+=(--env.kwargs.probe-budget-override "${PROBE_BUDGET}")
+  fi
+  if [[ -n "${MAX_TURNS}" ]]; then
+    CMD+=(
+      --env.kwargs.max-turns-override "${MAX_TURNS}"
+      --env.max-turns "${MAX_TURNS}"
+      --rollout.max-turns "${MAX_TURNS}"
+    )
+  fi
+
   if [[ "${SANITY_OVERFIT}" == true ]]; then
     CMD+=(
       --trainer.total-steps 20
       --trainer.eval-interval 5
       --trainer.save-interval 10
       --logging.experiment-name grpo_qwen25_3b_sanity_overfit64
-      --data.train-files data/train_tier0_overfit64.jsonl
+      --data.train-files "${OVERFIT_REL}"
       --curriculum.sanity-overfit true
     )
+  elif [[ "${IS_STATIC}" == true ]]; then
+    CMD+=(--logging.experiment-name grpo_qwen25_3b_prime_static_b0)
   fi
 fi
 
@@ -191,8 +301,11 @@ if [[ ! -f "${CONFIG_PATH}" ]]; then
 fi
 
 if [[ "${DRY_RUN}" == true ]]; then
-  echo "[dry-run] backend=${BACKEND} sanity_overfit=${SANITY_OVERFIT}"
+  echo "[dry-run] backend=${BACKEND} sanity_overfit=${SANITY_OVERFIT} probe_budget=${PROBE_BUDGET:-default} max_turns=${MAX_TURNS:-default} skip_loss_mask_check=${SKIP_LOSS_MASK_CHECK}"
   echo "[dry-run] config=${CONFIG_PATH}"
+  if [[ "${SKIP_LOSS_MASK_CHECK}" != true ]]; then
+    echo "[dry-run] preflight: ${PYTHON_BIN} ${REPO_ROOT}/scripts/verify_loss_mask.py"
+  fi
   echo "[dry-run] command:"
   printf '  %q' "${CMD[@]}"
   printf '\n'
@@ -213,5 +326,10 @@ else
   fi
 fi
 
-echo "[train_grpo] Launching backend=${BACKEND} (sanity_overfit=${SANITY_OVERFIT})..."
+if [[ "${SKIP_LOSS_MASK_CHECK}" != true ]]; then
+  echo "[train_grpo] Running pre-training loss-mask verification gate..."
+  "${PYTHON_BIN}" "${REPO_ROOT}/scripts/verify_loss_mask.py"
+fi
+
+echo "[train_grpo] Launching backend=${BACKEND} (sanity_overfit=${SANITY_OVERFIT}, static_only=${IS_STATIC})..."
 exec "${CMD[@]}"

@@ -136,27 +136,43 @@ PASS: Stage 1+2 mean latency < 5.0 ms
 *(Uses the CLI entry points declared in `pyproject.toml`: `bytecode-build-datasets`, `bytecode-eval`, `bytecode-analyze`.)*
 
 ```bash
-# Generate training splits + fixed 400-task eval suite into data/
+# Generate raw JSONL splits (including eval_suite_400.jsonl & eval_select_60.jsonl),
+# plus verl chat-formatted splits in data/verl/ and static B=0 splits in data/verl_static/
 bytecode-build-datasets --output-dir data
 
 # Run oracle evaluation with Z3 formal equivalence verification
 bytecode-eval --agent oracle --use-z3 --dataset data/eval_suite_400.jsonl --output results/oracle_trajectories.jsonl
 
+# Stratified 50-task quick eval (reports turn_valid_tool_call_rate vs valid_format_rate)
+bytecode-eval --agent oracle --use-z3 --dataset data/eval_suite_400.jsonl --stratified --limit 50 --output results/oracle_strat50.jsonl
+
+# Or evaluate the fixed 60-task stratified selection (12 per tier, 6 Mode A / 6 Mode B)
+bytecode-eval --agent oracle --use-z3 --dataset data/eval_select_60.jsonl --output results/oracle_select60.jsonl
+
 # Compute emergent strategy metrics (differential probing, live watchpoints, probe allocation)
 bytecode-analyze results/oracle_trajectories.jsonl
 ```
 
-### 4. Launch Multi-Turn GRPO Training (1× A100 80GB)
+In evaluation summaries, `turn_valid_tool_call_rate` measures per-turn `<tool_call>` schema validity across all turns, whereas `valid_format_rate` measures whether the episode concluded with a syntactically valid `submit_solution`.
 
-Both training configs use **Dr. GRPO** (`norm_adv_by_std = false`, asymmetric clipping `eps_low = 0.2, eps_high = 0.28`, `kl_coef = 0.0`), **observation-token loss masking**, group size `G = 8`, `32` prompts/step, max context `4096`, and a 3-stage 150-step curriculum (`0–40`: 60% Tier 0 / 40% Tier 1; `40–100`: 20% Tier 0 / 50% Tier 1 / 30% Tier 2; `100–150`: 10% Tier 0 / 40% Tier 1 / 50% Tier 2).
+### 4. Verify Loss Masking & Launch GRPO Training (1× A100 80GB)
+
+Both training configs use **Dr. GRPO** (`norm_adv_by_std = false`, asymmetric clipping `eps_low = 0.2, eps_high = 0.28`, `kl_coef = 0.0`), **observation-token loss masking**, group size `G = 8`, `32` prompts/step, max context `8192` (`2048` prompt + `6144` response, `1024` per-turn max tokens), and a 3-stage 150-step curriculum (`0–40`: 60% Tier 0 / 40% Tier 1; `40–100`: 20% Tier 0 / 50% Tier 1 / 30% Tier 2; `100–150`: 10% Tier 0 / 40% Tier 1 / 50% Tier 2).
 
 ```bash
+# Pre-training rollout & observation loss-mask verification gate (runs automatically before training)
+.venv/bin/python scripts/verify_loss_mask.py
+
 # Dry-run check on CPU / macOS (verifies config and prints resolved launch command)
 ./scripts/train_grpo.sh --backend verl --dry-run
 ./scripts/train_grpo.sh --backend prime --dry-run
 
 # 20-step 64-task Tier-0 overfit sanity check
 ./scripts/train_grpo.sh --backend verl --sanity-overfit
+
+# Single-turn static baseline (B=0, max_turns=1; uses configs/grpo_qwen3_4b_verl_static.yaml & data/verl_static/)
+./scripts/train_grpo.sh --backend verl --static-only
+./scripts/train_grpo.sh --backend verl --probe-budget 0 --max-turns 1
 
 # Full 150-step multi-turn GRPO run on 1x A100 80GB
 ./scripts/train_grpo.sh --backend verl     # Qwen/Qwen3-4B (configs/grpo_qwen3_4b_verl.yaml)
@@ -174,10 +190,12 @@ bytecode-archaeology-rl/
 ├── pyproject.toml                      # Dependencies and CLI entry points
 ├── configs/
 │   ├── grpo_qwen3_4b_verl.yaml         # verl multi-turn GRPO config (Qwen/Qwen3-4B, 1x A100)
+│   ├── grpo_qwen3_4b_verl_static.yaml  # verl static baseline config (B=0, max_turns=1)
 │   └── grpo_qwen25_3b_prime.toml       # prime-rl / verifiers config (Qwen2.5-Coder-3B-Instruct, 1x A100)
 ├── scripts/
 │   ├── bench_vm_verifier.py            # ArchVM throughput & <5ms verifier latency benchmark
-│   └── train_grpo.sh                   # Multi-backend GRPO launcher (--backend, --sanity-overfit, --dry-run)
+│   ├── verify_loss_mask.py             # Pre-training rollout & observation loss-mask gate
+│   └── train_grpo.sh                   # Multi-backend GRPO launcher (--backend, --static-only, --dry-run)
 ├── src/
 │   └── bytecode_arch/
 │       ├── __init__.py

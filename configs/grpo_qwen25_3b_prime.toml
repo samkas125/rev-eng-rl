@@ -7,7 +7,7 @@ name = "Qwen/Qwen2.5-Coder-3B-Instruct"
 dtype = "bfloat16"
 attn_implementation = "flash_attention_2"
 gradient_checkpointing = true
-max_context = 4096
+max_context = 8192
 
 [lora]
 enabled = true
@@ -30,9 +30,9 @@ total_steps = 150
 prompts_per_step = 32
 group_size = 8
 rollouts_per_step = 256
-max_context = 4096
-max_prompt_length = 1536
-max_response_length = 2560
+max_context = 8192
+max_prompt_length = 2048
+max_response_length = 6144
 save_interval = 25
 eval_interval = 25
 val_before_train = true
@@ -64,6 +64,7 @@ gpu_memory_utilization = 0.45
 temperature = 1.0
 top_p = 0.95
 max_turns = 14
+per_turn_max_tokens = 1024
 eval_temperature = 0.0
 eval_top_p = 1.0
 
@@ -74,6 +75,12 @@ tier = "easy"
 use_z3 = false
 partial_credit = false
 max_turns = 14
+
+[env.kwargs]
+# Default multi-turn uses per-task budgets (keys omitted).
+# For static-only baseline (B=0, max_turns=1), pass via CLI or uncomment:
+# probe_budget_override = 0
+# max_turns_override = 1
 
 [data]
 train_files = ["data/train_*.jsonl"]
