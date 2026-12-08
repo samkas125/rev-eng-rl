@@ -1,0 +1,110 @@
+# Multi-turn GRPO / Dr. GRPO configuration for prime-rl + verifiers on 1x A100 80GB
+# Target model: Qwen/Qwen2.5-Coder-3B-Instruct
+# Launch via: ./scripts/train_grpo.sh --backend prime
+
+[model]
+name = "Qwen/Qwen2.5-Coder-3B-Instruct"
+dtype = "bfloat16"
+attn_implementation = "flash_attention_2"
+gradient_checkpointing = true
+max_context = 4096
+
+[lora]
+enabled = true
+r = 32
+alpha = 64
+dropout = 0.0
+target_modules = [
+  "q_proj",
+  "k_proj",
+  "v_proj",
+  "o_proj",
+  "gate_proj",
+  "up_proj",
+  "down_proj",
+]
+
+[trainer]
+n_gpus = 1
+total_steps = 150
+prompts_per_step = 32
+group_size = 8
+rollouts_per_step = 256
+max_context = 4096
+max_prompt_length = 1536
+max_response_length = 2560
+save_interval = 25
+eval_interval = 25
+val_before_train = true
+output_dir = "checkpoints/grpo_qwen25_3b_prime"
+
+[grpo]
+adv_estimator = "grpo"
+norm_adv_by_std = false
+eps_low = 0.2
+eps_high = 0.28
+kl_coef = 0.0
+mask_env_observations = true
+entropy_coef = 0.0
+ppo_epochs = 1
+
+[optim]
+optimizer = "adamw_8bit"
+lr = 5.0e-6
+warmup_steps = 10
+lr_scheduler = "cosine_with_min_lr"
+weight_decay = 0.01
+grad_clip = 1.0
+betas = [0.9, 0.999]
+
+[rollout]
+backend = "vllm"
+colocated = true
+gpu_memory_utilization = 0.45
+temperature = 1.0
+top_p = 0.95
+max_turns = 14
+eval_temperature = 0.0
+eval_top_p = 1.0
+
+[env]
+id = "bytecode_arch.env.verifiers_adapter:load_environment"
+split = "train"
+tier = "easy"
+use_z3 = false
+partial_credit = false
+max_turns = 14
+
+[data]
+train_files = ["data/train_*.jsonl"]
+val_files = ["data/eval_suite_400.jsonl"]
+prompt_key = "prompt"
+shuffle = true
+
+[curriculum]
+enabled = true
+sanity_overfit = false
+
+[[curriculum.stages]]
+name = "foundation"
+start_step = 0
+end_step = 40
+tier_weights = { easy = 0.60, medium = 0.40, hard = 0.00 }
+
+[[curriculum.stages]]
+name = "intermediate"
+start_step = 40
+end_step = 100
+tier_weights = { easy = 0.20, medium = 0.50, hard = 0.30 }
+
+[[curriculum.stages]]
+name = "mastery"
+start_step = 100
+end_step = 150
+tier_weights = { easy = 0.10, medium = 0.40, hard = 0.50 }
+
+[logging]
+project_name = "bytecode-archaeology-rl"
+experiment_name = "grpo_qwen25_3b_prime_multiturn"
+wandb = true
+log_trajectories = true
