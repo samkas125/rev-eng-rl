@@ -1,4 +1,4 @@
-"""Clean AST, procedural synthesis, and CFG compiler for ArchVM programs."""
+"""Clean AST, procedural synthesis, CFG compiler, obfuscation passes, and curriculum."""
 
 from __future__ import annotations
 
@@ -42,6 +42,26 @@ from bytecode_arch.gen.compiler import (
     compile_to_ir,
     lower_ir_to_program,
 )
+from bytecode_arch.gen.curriculum import (
+    TIER_CONFIGS,
+    TaskSpec,
+    TierConfig,
+    derive_episode_seed,
+    generate_task,
+)
+from bytecode_arch.gen.obfuscate import (
+    PASS_REGISTRY,
+    apply_obfuscation_pipeline,
+    compute_block_dead_regs,
+    compute_liveness,
+    insn_reads_writes,
+    pass_cff,
+    pass_const_unfold,
+    pass_dead_code,
+    pass_opaque_pred,
+    pass_reg_rename,
+    term_reads,
+)
 from bytecode_arch.gen.synth import (
     synthesize_spec_recovery,
     synthesize_trigger_synthesis,
@@ -57,7 +77,6 @@ __all__ = [
     "EXPR_REGS",
     "Expr",
     "ForRange",
-    "IfStmt",
     "IRBranchLT",
     "IRBranchNonZero",
     "IRBranchZero",
@@ -66,24 +85,41 @@ __all__ = [
     "IRJump",
     "IRProgram",
     "IRTerminator",
+    "IfStmt",
     "Let",
     "LocalVar",
+    "PASS_REGISTRY",
     "ReturnStmt",
     "Stmt",
+    "TIER_CONFIGS",
+    "TaskSpec",
+    "TierConfig",
     "TriggerHalt",
     "VALID_BINOPS",
     "VALID_COND_OPS",
     "VALID_MODES",
     "Var",
+    "apply_obfuscation_pipeline",
     "clean_ast_stats",
     "clean_to_z3",
     "compile_clean_program",
     "compile_to_ir",
+    "compute_block_dead_regs",
+    "compute_liveness",
+    "derive_episode_seed",
     "eval_clean_program",
     "eval_cond",
     "eval_expr",
+    "generate_task",
+    "insn_reads_writes",
     "lower_ir_to_program",
+    "pass_cff",
+    "pass_const_unfold",
+    "pass_dead_code",
+    "pass_opaque_pred",
+    "pass_reg_rename",
     "synthesize_spec_recovery",
     "synthesize_trigger_synthesis",
+    "term_reads",
     "to_python_source",
 ]
