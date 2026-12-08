@@ -64,15 +64,20 @@ class ParsedAction:
     error: str | None
 
 
-def format_initial_observation(task: TaskSpec, probe_budget: int | None = None) -> str:
+def format_initial_observation(
+    task: TaskSpec,
+    probe_budget: int | None = None,
+    max_turns: int | None = None,
+) -> str:
     """Format the Turn-0 task header and initial disassembly slice."""
     n = len(task.program.instructions)
     budget = task.probe_budget if probe_budget is None else int(probe_budget)
+    turns = task.max_turns if max_turns is None else int(max_turns)
     reg_map = ", ".join(f"R{i}=x{i}" for i in range(task.arity))
     header = (
         f"[TASK] mode={task.mode} | arity={task.arity} ({reg_map}) | "
         f"domain=uint32 | insns={n} | probe_budget={budget} | "
-        f"max_turns={task.max_turns} | max_disasm={task.max_disasm}"
+        f"max_turns={turns} | max_disasm={task.max_disasm}"
     )
     if n <= 48:
         disasm = disassemble(task.program, 0, n)

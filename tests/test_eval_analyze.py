@@ -14,8 +14,11 @@ from bytecode_arch.eval import (
     OracleAgent,
     analyze_trajectories,
     build_all_datasets,
+    build_stratified_sample,
     evaluate_dataset,
+    export_verl_jsonl,
     load_tasks_jsonl,
+    summarize_trajectories,
 )
 from bytecode_arch.eval.analyze import main as analyze_main
 from bytecode_arch.eval.build_datasets import main as build_datasets_main
@@ -366,3 +369,214 @@ def test_cli_entrypoints_end_to_end(tmp_path: Path) -> None:
     assert rc3 == 0
     analysis = json.loads(analysis_path.read_text(encoding="utf-8"))
     assert analysis["total_episodes"] == 4
+
+
+def test_build_all_datasets_verl_and_eval_select_60(tmp_path: Path) -> None:
+    """build_all_datasets exports eval_select_60, verl/, and verl_static/, loadable by load_tasks_jsonl."""
+    verl_dir = tmp_path / "with_verl"
+    summary = build_all_datasets(
+        verl_dir,
+        train_per_tier=2,
+        eval_per_tier=6,
+        include_verl=True,
+    )
+
+    select_path = verl_dir / "eval_select_60.jsonl"
+    assert select_path.exists()
+    assert Path(summary["files"]["eval_select_60"]) == select_path
+    assert Path(summary["eval_select_60"]["path"]) == select_path
+    select_tasks = load_tasks_jsonl(select_path)
+    assert len(select_tasks) == summary["eval_select_60"]["count"]
+    assert len(select_tasks) > 0
+
+    for split_key, expected_len in (
+        ("train_easy", 2),
+        ("train_medium", 2),
+        ("train_hard", 2),
+        ("eval_suite_400", 24),
+    ):
+        raw_tasks = load_tasks_jsonl(verl_dir / f"{split_key}.jsonl")
+        verl_path = verl_dir / "verl" / f"{split_key}.jsonl"
+        static_path = verl_dir / "verl_static" / f"{split_key}.jsonl"
+        assert verl_path.exists()
+        assert static_path.exists()
+        assert Path(summary["verl"]["files"][split_key]) == verl_path
+        assert summary["verl"]["counts"][split_key] == expected_len
+        assert Path(summary["verl_static"]["files"][split_key]) == static_path
+        assert summary["verl_static"]["counts"][split_key] == expected_len
+
+        loaded_verl = load_tasks_jsonl(verl_path)
+        loaded_static = load_tasks_jsonl(static_path)
+        assert [t.task_id for t in loaded_verl] == [t.task_id for t in raw_tasks]
+        assert [t.task_id for t in loaded_static] == [t.task_id for t in raw_tasks]
+        assert [t.seed for t in loaded_verl] == [t.seed for t in raw_tasks]
+
+        first_verl_row = json.loads(verl_path.read_text(encoding="utf-8").splitlines()[0])
+        assert isinstance(first_verl_row.get("extra_info"), dict)
+        assert "task" in first_verl_row["extra_info"]
+
+    direct_verl_path = tmp_path / "direct_verl.jsonl"
+    direct_rows = export_verl_jsonl(
+        load_tasks_jsonl(verl_dir / "train_easy.jsonl"),
+        direct_verl_path,
+        probe_budget_override=0,
+        max_turns_override=1,
+    )
+    assert len(direct_rows) == 2
+    assert len(load_tasks_jsonl(direct_verl_path)) == 2
+
+    no_verl_dir = tmp_path / "no_verl"
+    no_verl_summary = build_all_datasets(
+        no_verl_dir,
+        train_per_tier=2,
+        eval_per_tier=4,
+        include_verl=False,
+    )
+    assert not (no_verl_dir / "verl").exists()
+    assert not (no_verl_dir / "verl_static").exists()
+    assert no_verl_summary["verl"]["files"] == {}
+    assert no_verl_summary["verl_static"]["files"] == {}
+
+
+def test_build_stratified_sample_and_evaluate_dataset_stratified() -> None:
+    """build_stratified_sample and evaluate_dataset(..., stratified=True) balance (tier, mode)."""
+    synthetic_rows: list[dict[str, Any]] = []
+    for tier in ("easy", "medium", "hard"):
+        for mode in ("spec_recovery", "trigger_synthesis"):
+            for idx in range(5):
+                synthetic_rows.append({"tier": tier, "mode": mode, "id": f"{tier}_{mode}_{idx}"})
+
+    sampled = build_stratified_sample(synthetic_rows, max_per_stratum=3)
+    assert len(sampled) == 18
+    assert {(r["tier"], r["mode"]) for r in sampled[:6]} == {
+        (t, m)
+        for t in ("easy", "medium", "hard")
+        for m in ("spec_recovery", "trigger_synthesis")
+    }
+    assert len({(r["tier"], r["mode"]) for r in sampled[6:12]}) == 6
+
+    tasks = []
+    ep = 0
+    for tier in ("easy", "medium", "hard"):
+        for mode in ("spec_recovery", "trigger_synthesis"):
+            for _ in range(2):
+                tasks.append(generate_task("test_strat", tier, ep, mode=mode))
+                ep += 1
+
+    trajectories, summary = evaluate_dataset(
+        tasks=tasks,
+        agent_type="oracle",
+        stratified=True,
+        limit=6,
+    )
+    assert len(trajectories) == 6
+    assert summary["total_tasks"] == 6
+    assert {(t["tier"], t["mode"]) for t in trajectories} == {
+        (t, m)
+        for t in ("easy", "medium", "hard")
+        for m in ("spec_recovery", "trigger_synthesis")
+    }
+
+    # Verify max_turns_override=1 allows direct submit even for OracleAgent(probe_before_submit=False)
+    single_turn_trajs, single_turn_summary = evaluate_dataset(
+        tasks=tasks[:2],
+        agent_type="oracle",
+        max_turns_override=1,
+    )
+    assert len(single_turn_trajs) == 2
+    assert single_turn_summary["pass_at_1"] == 1.0
+    assert all(t["max_turns"] == 1 for t in single_turn_trajs)
+
+
+def test_turn_valid_tool_call_rate_vs_episode_valid_format_rate() -> None:
+    """turn_valid_tool_call_rate tracks per-turn validity separately from episode valid_format_rate."""
+    empty_summary = summarize_trajectories([])
+    assert empty_summary["total_assistant_turns"] == 0
+    assert empty_summary["valid_tool_call_turns"] == 0
+    assert empty_summary["turn_valid_tool_call_rate"] == 0.0
+
+    synthetic_summary = summarize_trajectories(
+        [
+            {
+                "tier": "easy",
+                "mode": "trigger_synthesis",
+                "verified": False,
+                "format_ok": False,
+                "turns": 2,
+                "r_total": 0.0,
+                "tool_calls": [
+                    {"turn": 1, "tool": "run_vm", "args": {"inputs": [0]}, "error": None},
+                    {"turn": 2, "tool": None, "args": None, "error": "Malformed JSON"},
+                ],
+            }
+        ]
+    )
+    assert synthetic_summary["total_assistant_turns"] == 2
+    assert synthetic_summary["valid_tool_call_turns"] == 1
+    assert synthetic_summary["turn_valid_tool_call_rate"] == pytest.approx(0.5)
+    assert synthetic_summary["valid_format_rate"] == pytest.approx(0.0)
+
+    task = generate_task("test_turn_rate", "easy", 0, mode="trigger_synthesis")
+    responses = [
+        json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                "<think>Probing first.</think>"
+                                f'<tool_call>{{"tool": "run_vm", "args": {{"inputs": {[0] * task.arity}}}}}</tool_call>'
+                            )
+                        }
+                    }
+                ]
+            }
+        ).encode("utf-8"),
+        json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "<think>Oops broken tool call</think><tool_call>{not json}</tool_call>"
+                        }
+                    }
+                ]
+            }
+        ).encode("utf-8"),
+    ]
+    recorded_payloads: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def _fake_urlopen(req: Any, timeout: float = 0.0) -> _FakeResp:
+        del timeout
+        recorded_payloads.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResp(responses.pop(0))
+
+    with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        trajectories, summary = evaluate_dataset(
+            tasks=[task],
+            agent_type="openai",
+            max_turns_override=2,
+            max_tokens=256,
+        )
+
+    assert len(trajectories) == 1
+    assert trajectories[0]["turns"] == 2
+    assert trajectories[0]["format_ok"] is False
+    assert recorded_payloads[0]["max_tokens"] == 256
+    assert summary["total_assistant_turns"] == 2
+    assert summary["valid_tool_call_turns"] == 1
+    assert summary["turn_valid_tool_call_rate"] == pytest.approx(0.5)
+    assert summary["valid_format_rate"] == pytest.approx(0.0)

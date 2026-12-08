@@ -21,6 +21,7 @@ from bytecode_arch.env import (
     format_tool_response,
     load_environment,
     parse_action,
+    task_to_verl_record,
     total_reward,
 )
 from bytecode_arch.gen.ast_nodes import to_python_source
@@ -524,3 +525,233 @@ def test_verl_adapter_and_loss_mask_smoke() -> None:
                 assert sum(seg_mask) == 0
         offset += n_tok
     assert offset == len(input_ids)
+
+
+def test_max_turns_1_static_only_enforcement_all_adapters() -> None:
+    """max_turns_override=1 + probe_budget_override=0 enforces static single-turn across env and adapters."""
+    task = generate_task("test_static_1t", "easy", 7, mode="spec_recovery")
+    clean_code = to_python_source(task.clean_program)
+
+    # 1. BytecodeArchEnv: invalid max_turns_override raises ValueError
+    env = BytecodeArchEnv()
+    with pytest.raises(ValueError, match="max_turns"):
+        env.reset(task=task, max_turns_override=0)
+
+    obs, info = env.reset(task=task, probe_budget_override=0, max_turns_override=1)
+    assert "probe_budget=0" in obs
+    assert "max_turns=1" in obs
+    assert info["probe_budget"] == 0
+    assert info["max_turns"] == 1
+
+    # Non-submit tool (inspect_disasm) truncates immediately on turn 1
+    obs_d, r_d, term_d, trunc_d, info_d = env.step(
+        _make_action("Inspect", "inspect_disasm", {"start_pc": 0, "end_pc": 2})
+    )
+    assert "disasm" in _parse_tool_resp(obs_d)
+    assert term_d is False
+    assert trunc_d is True
+    assert r_d == pytest.approx(-0.1)
+    assert info_d["max_turns"] == 1
+    assert info_d["trajectory"]["max_turns"] == 1
+    assert info_d["trajectory"]["truncated"] is True
+
+    # run_vm rejected and truncates on turn 1
+    env.reset(task=task, probe_budget_override=0, max_turns_override=1)
+    obs_vm, r_vm, term_vm, trunc_vm, info_vm = env.step(
+        _make_action("Probe", "run_vm", {"inputs": [0] * task.arity})
+    )
+    p_vm = _parse_tool_resp(obs_vm)
+    assert "error" in p_vm
+    assert p_vm["probes_left"] == 0
+    assert term_vm is False
+    assert trunc_vm is True
+    assert r_vm == pytest.approx(-0.1)
+    assert info_vm["probes_used"] == 0
+
+    # Single-turn submit_solution passes
+    env.reset(task=task, probe_budget_override=0, max_turns_override=1)
+    obs_ok, r_ok, term_ok, trunc_ok, info_ok = env.step(
+        _make_action("Solve statically", "submit_solution", {"code": clean_code})
+    )
+    assert term_ok is True
+    assert trunc_ok is False
+    assert _parse_tool_resp(obs_ok)["verified"] is True
+    assert r_ok == pytest.approx(1.0)
+    assert info_ok["trajectory"]["max_turns"] == 1
+
+    # 2. BytecodeArchVerlInteraction (explicit overrides + config fallback)
+    interaction = BytecodeArchVerlInteraction(
+        config={"probe_budget_override": 0, "max_turns_override": 1, "use_z3": True}
+    )
+    init_obs_trunc = interaction.start_interaction("v-trunc", task.to_dict())
+    assert "probe_budget=0" in init_obs_trunc
+    assert "max_turns=1" in init_obs_trunc
+    done_vm, resp_vm, r_verl_vm, _ = interaction.generate_response(
+        "v-trunc",
+        [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": init_obs_trunc},
+            {
+                "role": "assistant",
+                "content": _make_action("Probe", "run_vm", {"inputs": [0] * task.arity}),
+            },
+        ],
+    )
+    assert done_vm is True
+    assert "error" in _parse_tool_resp(resp_vm)
+    assert _parse_tool_resp(resp_vm)["probes_left"] == 0
+    assert r_verl_vm == pytest.approx(-0.1)
+    traj_verl_trunc = interaction.finalize_interaction("v-trunc")
+    assert traj_verl_trunc["truncated"] is True
+    assert traj_verl_trunc["max_turns"] == 1
+
+    init_obs_pass = interaction.start_interaction("v-pass", task.to_dict())
+    done_pass, resp_pass, r_verl_pass, _ = interaction.generate_response(
+        "v-pass",
+        [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": init_obs_pass},
+            {
+                "role": "assistant",
+                "content": _make_action("Solve", "submit_solution", {"code": clean_code}),
+            },
+        ],
+    )
+    assert done_pass is True
+    assert _parse_tool_resp(resp_pass)["verified"] is True
+    assert r_verl_pass == pytest.approx(1.0)
+    assert interaction.finalize_interaction("v-pass")["verified"] is True
+
+    # 3. BytecodeArchVerifiersEnv
+    vf_env = load_environment(
+        split="test_static_1t",
+        tier="easy",
+        probe_budget_override=0,
+        max_turns_override=1,
+        use_z3=True,
+    )
+    msgs_trunc = vf_env.get_initial_messages(task)
+    assert "probe_budget=0" in msgs_trunc[1]["content"]
+    assert "max_turns=1" in msgs_trunc[1]["content"]
+
+    state_trunc = vf_env.init_state(task=task)
+    assert state_trunc["info"]["probe_budget"] == 0
+    assert state_trunc["info"]["max_turns"] == 1
+    msgs_trunc.append(
+        {
+            "role": "assistant",
+            "content": _make_action("Probe", "run_vm", {"inputs": [0] * task.arity}),
+        }
+    )
+    vf_resp_vm, state_trunc = vf_env.env_response(msgs_trunc, state_trunc)
+    assert "error" in _parse_tool_resp(vf_resp_vm["content"])
+    assert _parse_tool_resp(vf_resp_vm["content"])["probes_left"] == 0
+    assert vf_env.is_completed(msgs_trunc, state_trunc) is True
+    assert state_trunc["truncated"] is True
+    assert total_reward(state_trunc) == pytest.approx(-0.1)
+
+    msgs_pass = vf_env.get_initial_messages(task)
+    state_pass = vf_env.init_state(task=task)
+    msgs_pass.append(
+        {
+            "role": "assistant",
+            "content": _make_action("Solve", "submit_solution", {"code": clean_code}),
+        }
+    )
+    vf_resp_ok, state_pass = vf_env.env_response(msgs_pass, state_pass)
+    assert _parse_tool_resp(vf_resp_ok["content"])["verified"] is True
+    assert vf_env.is_completed(msgs_pass, state_pass) is True
+    assert state_pass["terminated"] is True
+    assert state_pass["truncated"] is False
+    assert correctness_reward(state_pass) == pytest.approx(1.0)
+    assert total_reward(state_pass) == pytest.approx(1.0)
+
+
+def test_task_to_verl_record_and_start_interaction_from_record() -> None:
+    """task_to_verl_record builds valid verl schema and start_interaction consumes full records."""
+    task = generate_task("test_verl_rec", "easy", 9, mode="spec_recovery")
+    clean_code = to_python_source(task.clean_program)
+
+    record = task_to_verl_record(
+        task,
+        probe_budget_override=0,
+        max_turns_override=1,
+        use_z3=True,
+    )
+    assert record["data_source"] == "bytecode_arch"
+    assert record["ability"] == task.mode
+    assert record["reward_model"] == {
+        "style": "rule",
+        "ground_truth": {"task_id": task.task_id, "mode": task.mode},
+    }
+    assert len(record["prompt"]) == 2
+    assert record["prompt"][0] == {"role": "system", "content": SYSTEM_PROMPT}
+    assert record["prompt"][1]["role"] == "user"
+    assert "probe_budget=0" in record["prompt"][1]["content"]
+    assert "max_turns=1" in record["prompt"][1]["content"]
+
+    extra = record["extra_info"]
+    assert extra["task"] == task.to_dict()
+    assert extra["task_id"] == task.task_id
+    assert extra["tier"] == task.tier
+    assert extra["mode"] == task.mode
+    assert extra["probe_budget_override"] == 0
+    assert extra["max_turns_override"] == 1
+    assert extra["interaction_kwargs"] == {
+        "name": "bytecode_arch",
+        "task_dict": task.to_dict(),
+        "probe_budget_override": 0,
+        "max_turns_override": 1,
+        "use_z3": True,
+    }
+
+    # Also verify dict input to task_to_verl_record produces identical result
+    assert (
+        task_to_verl_record(
+            task.to_dict(),
+            probe_budget_override=0,
+            max_turns_override=1,
+            use_z3=True,
+        )
+        == record
+    )
+
+    # BytecodeArchVerlInteraction.start_interaction consumes the full verl record directly
+    interaction = BytecodeArchVerlInteraction()
+    init_obs = interaction.start_interaction("verl-rec-1", record)
+    assert init_obs == record["prompt"][1]["content"]
+
+    # Overrides from extra_info are active (run_vm rejected & truncates on turn 1)
+    done, resp, reward, info = interaction.generate_response(
+        "verl-rec-1",
+        [
+            *record["prompt"],
+            {
+                "role": "assistant",
+                "content": _make_action("Probe", "run_vm", {"inputs": [0] * task.arity}),
+            },
+        ],
+    )
+    assert done is True
+    assert "error" in _parse_tool_resp(resp)
+    assert reward == pytest.approx(-0.1)
+    assert info["trajectory"]["max_turns"] == 1
+    assert info["trajectory"]["probe_budget"] == 0
+    interaction.finalize_interaction("verl-rec-1")
+
+    # Single-turn solve on full record
+    interaction.start_interaction("verl-rec-2", record)
+    done_ok, resp_ok, reward_ok, _ = interaction.generate_response(
+        "verl-rec-2",
+        [
+            *record["prompt"],
+            {
+                "role": "assistant",
+                "content": _make_action("Solve", "submit_solution", {"code": clean_code}),
+            },
+        ],
+    )
+    assert done_ok is True
+    assert _parse_tool_resp(resp_ok)["verified"] is True
+    assert reward_ok == pytest.approx(1.0)
+    interaction.finalize_interaction("verl-rec-2")

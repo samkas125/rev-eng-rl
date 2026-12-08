@@ -8,6 +8,8 @@ from bytecode_arch.eval.analyze import (
 from bytecode_arch.eval.build_datasets import (
     build_all_datasets,
     build_split,
+    build_stratified_sample,
+    export_verl_jsonl,
     load_tasks_jsonl,
 )
 from bytecode_arch.eval.run_eval import (
@@ -25,7 +27,9 @@ __all__ = [
     "analyze_trajectories",
     "build_all_datasets",
     "build_split",
+    "build_stratified_sample",
     "evaluate_dataset",
+    "export_verl_jsonl",
     "format_analysis_table",
     "load_tasks_jsonl",
     "load_trajectories_jsonl",

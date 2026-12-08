@@ -56,6 +56,7 @@ class BytecodeArchEnv:
     def __init__(self) -> None:
         self.task: TaskSpec | None = None
         self.probe_budget: int = 0
+        self.max_turns: int = 0
         self.use_z3: bool = False
         self.partial_credit: bool = False
         self.probes_used: int = 0
@@ -79,6 +80,7 @@ class BytecodeArchEnv:
         tier: str = "easy",
         episode_id: int = 0,
         probe_budget_override: int | None = None,
+        max_turns_override: int | None = None,
         use_z3: bool = False,
         partial_credit: bool = False,
     ) -> tuple[str, dict[str, Any]]:
@@ -90,8 +92,13 @@ class BytecodeArchEnv:
         if budget < 0:
             raise ValueError(f"probe_budget must be non-negative, got {budget}")
 
+        max_turns = task.max_turns if max_turns_override is None else int(max_turns_override)
+        if max_turns < 1:
+            raise ValueError(f"max_turns must be >= 1, got {max_turns}")
+
         self.task = task
         self.probe_budget = budget
+        self.max_turns = max_turns
         self.use_z3 = bool(use_z3)
         self.partial_credit = bool(partial_credit)
         self.probes_used = 0
@@ -108,7 +115,7 @@ class BytecodeArchEnv:
         self.last_reward_breakdown = None
         self._last_format_ok = False
 
-        obs = format_initial_observation(task, probe_budget=budget)
+        obs = format_initial_observation(task, probe_budget=budget, max_turns=max_turns)
         info: dict[str, Any] = {
             "task_id": task.task_id,
             "mode": task.mode,
@@ -116,7 +123,7 @@ class BytecodeArchEnv:
             "tier": task.tier,
             "passes": list(task.passes),
             "probe_budget": budget,
-            "max_turns": task.max_turns,
+            "max_turns": max_turns,
             "max_disasm": task.max_disasm,
         }
         return obs, info
@@ -128,6 +135,7 @@ class BytecodeArchEnv:
             "mode": self.task.mode,
             "tier": self.task.tier,
             "turn": self.turns,
+            "max_turns": self.max_turns,
             "probes_used": self.probes_used,
             "probes_left": max(0, self.probe_budget - self.probes_used),
             "disasm_calls": self.disasm_calls,
@@ -149,7 +157,7 @@ class BytecodeArchEnv:
             "arity": self.task.arity,
             "passes": list(self.task.passes),
             "turns": self.turns,
-            "max_turns": self.task.max_turns,
+            "max_turns": self.max_turns,
             "probes_used": self.probes_used,
             "probe_budget": self.probe_budget,
             "disasm_calls": self.disasm_calls,
@@ -353,7 +361,7 @@ class BytecodeArchEnv:
             resp = format_tool_response({"error": err_msg})
             info = self._base_info()
             info["parse_error"] = err_msg
-            if self.turns >= self.task.max_turns:
+            if self.turns >= self.max_turns:
                 reward, info = self._finalize_truncated(info)
                 return resp, reward, False, True, info
             return resp, 0.0, False, False, info
@@ -433,7 +441,7 @@ class BytecodeArchEnv:
         resp = format_tool_response(payload)
         info = self._base_info()
 
-        if self.turns >= self.task.max_turns:
+        if self.turns >= self.max_turns:
             reward, info = self._finalize_truncated(info)
             return resp, reward, False, True, info
 

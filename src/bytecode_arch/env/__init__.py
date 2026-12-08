@@ -19,6 +19,7 @@ from bytecode_arch.env.verifiers_adapter import (
 from bytecode_arch.env.verl_adapter import (
     BytecodeArchVerlInteraction,
     build_observation_loss_mask,
+    task_to_verl_record,
 )
 
 __all__ = [
@@ -36,4 +37,5 @@ __all__ = [
     "load_environment",
     "BytecodeArchVerlInteraction",
     "build_observation_loss_mask",
+    "task_to_verl_record",
 ]

@@ -62,6 +62,7 @@ class BytecodeArchVerifiersEnv(_BaseMultiTurnEnv):
         split: str = "train",
         tier: str = "easy",
         probe_budget_override: int | None = None,
+        max_turns_override: int | None = None,
         use_z3: bool = False,
         partial_credit: bool = False,
         **kwargs: Any,
@@ -69,6 +70,7 @@ class BytecodeArchVerifiersEnv(_BaseMultiTurnEnv):
         self.split = split
         self.tier = tier
         self.probe_budget_override = probe_budget_override
+        self.max_turns_override = max_turns_override
         self.use_z3 = bool(use_z3)
         self.partial_credit = bool(partial_credit)
         if _HAS_VERIFIERS:
@@ -78,6 +80,7 @@ class BytecodeArchVerifiersEnv(_BaseMultiTurnEnv):
         self,
         task: TaskSpec,
         probe_budget_override: int | None = None,
+        max_turns_override: int | None = None,
     ) -> list[dict[str, str]]:
         """Build initial [system, user] message list for a task."""
         budget = (
@@ -85,11 +88,20 @@ class BytecodeArchVerifiersEnv(_BaseMultiTurnEnv):
             if probe_budget_override is None
             else probe_budget_override
         )
+        max_turns = (
+            self.max_turns_override
+            if max_turns_override is None
+            else max_turns_override
+        )
         return [
             {"role": "system", "content": SYSTEM_PROMPT},
             {
                 "role": "user",
-                "content": format_initial_observation(task, probe_budget=budget),
+                "content": format_initial_observation(
+                    task,
+                    probe_budget=budget,
+                    max_turns=max_turns,
+                ),
             },
         ]
 
@@ -98,6 +110,7 @@ class BytecodeArchVerifiersEnv(_BaseMultiTurnEnv):
         task: TaskSpec | dict[str, Any] | None = None,
         episode_id: int = 0,
         probe_budget_override: int | None = None,
+        max_turns_override: int | None = None,
     ) -> dict[str, Any]:
         """Create and initialize a rollout state dict for `env_response`."""
         if task is None:
@@ -112,10 +125,16 @@ class BytecodeArchVerifiersEnv(_BaseMultiTurnEnv):
             if probe_budget_override is None
             else probe_budget_override
         )
+        max_turns = (
+            self.max_turns_override
+            if max_turns_override is None
+            else max_turns_override
+        )
         env = BytecodeArchEnv()
         obs, info = env.reset(
             task=resolved_task,
             probe_budget_override=budget,
+            max_turns_override=max_turns,
             use_z3=self.use_z3,
             partial_credit=self.partial_credit,
         )
@@ -173,6 +192,7 @@ class BytecodeArchVerifiersEnv(_BaseMultiTurnEnv):
         env.reset(
             task=task,
             probe_budget_override=self.probe_budget_override,
+            max_turns_override=self.max_turns_override,
             use_z3=self.use_z3,
             partial_credit=self.partial_credit,
         )
@@ -203,6 +223,7 @@ class BytecodeArchVerifiersEnv(_BaseMultiTurnEnv):
         state["truncated"] = truncated
         state["reward"] = reward
         state["turn"] = env.turns
+        state["max_turns"] = env.max_turns
         state["probes_used"] = env.probes_used
         state["probe_budget"] = env.probe_budget
         state["info"] = info
@@ -218,6 +239,7 @@ def load_environment(
     split: str = "train",
     tier: str = "easy",
     probe_budget_override: int | None = None,
+    max_turns_override: int | None = None,
     use_z3: bool = False,
     partial_credit: bool = False,
     **kwargs: Any,
@@ -227,6 +249,7 @@ def load_environment(
         split=split,
         tier=tier,
         probe_budget_override=probe_budget_override,
+        max_turns_override=max_turns_override,
         use_z3=use_z3,
         partial_credit=partial_credit,
         **kwargs,

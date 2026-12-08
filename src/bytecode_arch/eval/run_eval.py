@@ -32,7 +32,12 @@ def _format_turn(think: str, tool: str, args: dict[str, Any]) -> str:
 class EvalAgent(Protocol):
     """Protocol implemented by evaluation agents."""
 
-    def reset(self, task: TaskSpec, probe_budget: int) -> None:
+    def reset(
+        self,
+        task: TaskSpec,
+        probe_budget: int,
+        max_turns: int | None = None,
+    ) -> None:
         """Reset agent state at the start of an episode."""
         ...
 
@@ -53,13 +58,20 @@ class OracleAgent:
         self.inspect_long_disasm = bool(inspect_long_disasm)
         self._task: TaskSpec | None = None
         self._probe_budget: int = 0
+        self._max_turns: int = 0
         self._inspected_long: bool = False
         self._probes_sent: int = 0
         self._turns_sent: int = 0
 
-    def reset(self, task: TaskSpec, probe_budget: int) -> None:
+    def reset(
+        self,
+        task: TaskSpec,
+        probe_budget: int,
+        max_turns: int | None = None,
+    ) -> None:
         self._task = task
         self._probe_budget = int(probe_budget)
+        self._max_turns = task.max_turns if max_turns is None else int(max_turns)
         self._inspected_long = False
         self._probes_sent = 0
         self._turns_sent = 0
@@ -74,7 +86,7 @@ class OracleAgent:
         self._turns_sent += 1
 
         n_insns = len(task.program.instructions)
-        can_take_extra_turn = turn_idx < task.max_turns - 1
+        can_take_extra_turn = turn_idx < self._max_turns - 1
 
         if (
             self.inspect_long_disasm
@@ -133,12 +145,19 @@ class RandomAgent:
         self._rng = np.random.Generator(np.random.PCG64(int(seed)))
         self._task: TaskSpec | None = None
         self._probe_budget: int = 0
+        self._max_turns: int = 0
         self._probes_sent: int = 0
         self._turns_sent: int = 0
 
-    def reset(self, task: TaskSpec, probe_budget: int) -> None:
+    def reset(
+        self,
+        task: TaskSpec,
+        probe_budget: int,
+        max_turns: int | None = None,
+    ) -> None:
         self._task = task
         self._probe_budget = int(probe_budget)
+        self._max_turns = task.max_turns if max_turns is None else int(max_turns)
         self._probes_sent = 0
         self._turns_sent = 0
 
@@ -156,7 +175,7 @@ class RandomAgent:
         self._turns_sent += 1
 
         probes_left = max(0, self._probe_budget - self._probes_sent)
-        can_probe = probes_left > 0 and turn_idx < task.max_turns - 1
+        can_probe = probes_left > 0 and turn_idx < self._max_turns - 1
 
         if can_probe and float(self._rng.random()) < 0.75:
             self._probes_sent += 1
@@ -220,8 +239,13 @@ class OpenAIAgent:
         self.timeout = float(timeout)
         self.messages: list[dict[str, str]] = []
 
-    def reset(self, task: TaskSpec, probe_budget: int) -> None:
-        del task, probe_budget
+    def reset(
+        self,
+        task: TaskSpec,
+        probe_budget: int,
+        max_turns: int | None = None,
+    ) -> None:
+        del task, probe_budget, max_turns
         self.messages = [{"role": "system", "content": SYSTEM_PROMPT}]
 
     def _endpoint_url(self) -> str:
@@ -278,6 +302,7 @@ def _make_agent(
     model: str,
     base_url: str,
     api_key: str | None,
+    max_tokens: int = 1024,
     seed: int = 0,
 ) -> EvalAgent:
     if agent_type == "oracle":
@@ -285,10 +310,30 @@ def _make_agent(
     if agent_type == "random":
         return RandomAgent(seed=seed)
     if agent_type == "openai":
-        return OpenAIAgent(model=model, base_url=base_url, api_key=api_key)
+        return OpenAIAgent(
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            max_tokens=max_tokens,
+        )
     raise ValueError(
         f"Unknown agent_type {agent_type!r}; expected one of ('oracle', 'random', 'openai')"
     )
+
+
+_VALID_TOOLS: frozenset[str] = frozenset(
+    {"inspect_disasm", "run_vm", "set_watchpoint", "submit_solution"}
+)
+
+
+def _is_valid_tool_call_entry(entry: dict[str, Any]) -> bool:
+    if entry.get("tool") not in _VALID_TOOLS:
+        return False
+    if "parse_error" in entry:
+        return False
+    if "args" in entry and entry["args"] is None:
+        return False
+    return True
 
 
 def _compute_group_metrics(trajectories: Sequence[dict[str, Any]]) -> dict[str, Any]:
@@ -303,6 +348,9 @@ def _compute_group_metrics(trajectories: Sequence[dict[str, Any]]) -> dict[str, 
             "mean_probes_solved": 0.0,
             "ast_conciseness_ratio": None,
             "valid_format_rate": 0.0,
+            "total_assistant_turns": 0,
+            "valid_tool_call_turns": 0,
+            "turn_valid_tool_call_rate": 0.0,
             "mean_reward": 0.0,
         }
 
@@ -348,6 +396,23 @@ def _compute_group_metrics(trajectories: Sequence[dict[str, Any]]) -> dict[str, 
         else None
     )
     valid_format_rate = sum(1 for t in trajectories if t.get("format_ok")) / total
+    total_assistant_turns = sum(
+        int(t["turns"])
+        if t.get("turns") is not None
+        else len(t.get("tool_calls") or ())
+        for t in trajectories
+    )
+    valid_tool_call_turns = sum(
+        1
+        for t in trajectories
+        for entry in (t.get("tool_calls") or ())
+        if isinstance(entry, dict) and _is_valid_tool_call_entry(entry)
+    )
+    turn_valid_tool_call_rate = (
+        valid_tool_call_turns / total_assistant_turns
+        if total_assistant_turns > 0
+        else 0.0
+    )
     mean_reward = sum(float(t.get("r_total", 0.0)) for t in trajectories) / total
 
     return {
@@ -359,6 +424,9 @@ def _compute_group_metrics(trajectories: Sequence[dict[str, Any]]) -> dict[str, 
         "mean_probes_solved": mean_probes_solved,
         "ast_conciseness_ratio": ast_conciseness_ratio,
         "valid_format_rate": valid_format_rate,
+        "total_assistant_turns": total_assistant_turns,
+        "valid_tool_call_turns": valid_tool_call_turns,
+        "turn_valid_tool_call_rate": turn_valid_tool_call_rate,
         "mean_reward": mean_reward,
     }
 
@@ -377,6 +445,23 @@ def summarize_trajectories(trajectories: Sequence[dict[str, Any]]) -> dict[str, 
     return summary
 
 
+def _stratify_tasks(tasks: Sequence[TaskSpec]) -> list[TaskSpec]:
+    """Group tasks by (tier, mode) in sorted order and interleave round-robin."""
+    grouped: dict[tuple[str, str], list[TaskSpec]] = defaultdict(list)
+    for task in tasks:
+        grouped[(task.tier, task.mode)].append(task)
+
+    keys = sorted(grouped.keys())
+    ordered: list[TaskSpec] = []
+    max_len = max((len(grouped[key]) for key in keys), default=0)
+    for idx in range(max_len):
+        for key in keys:
+            bucket = grouped[key]
+            if idx < len(bucket):
+                ordered.append(bucket[idx])
+    return ordered
+
+
 def evaluate_dataset(
     tasks: list[TaskSpec] | Sequence[TaskSpec],
     agent_type: str = "oracle",
@@ -387,9 +472,13 @@ def evaluate_dataset(
     base_url: str = "http://localhost:8000/v1",
     api_key: str | None = None,
     seed: int = 0,
+    stratified: bool = False,
+    max_turns_override: int | None = None,
+    max_tokens: int = 1024,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run multi-turn evaluation across `tasks` and return (trajectories, summary)."""
-    selected = list(tasks[:limit]) if limit is not None else list(tasks)
+    ordered = _stratify_tasks(tasks) if stratified else list(tasks)
+    selected = ordered[:limit] if limit is not None else ordered
     env = BytecodeArchEnv()
     trajectories: list[dict[str, Any]] = []
 
@@ -399,14 +488,19 @@ def evaluate_dataset(
             model=model,
             base_url=base_url,
             api_key=api_key,
+            max_tokens=max_tokens,
             seed=seed + idx,
         )
         obs, info = env.reset(
             task=task,
             probe_budget_override=probe_budget_override,
+            max_turns_override=max_turns_override,
             use_z3=use_z3,
         )
-        agent.reset(task, env.probe_budget)
+        if max_turns_override is not None:
+            agent.reset(task, env.probe_budget, max_turns=max_turns_override)
+        else:
+            agent.reset(task, env.probe_budget)
 
         terminated = False
         truncated = False
@@ -473,6 +567,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Evaluate only the first N tasks in the dataset.",
     )
     parser.add_argument(
+        "--stratified",
+        action="store_true",
+        help="Interleave tasks round-robin across (tier, mode) strata before applying --limit.",
+    )
+    parser.add_argument(
+        "--max-turns",
+        type=int,
+        default=None,
+        help="Optional max_turns override applied to every episode.",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=1024,
+        help="Maximum completion tokens per turn for --agent openai (default: 1024).",
+    )
+    parser.add_argument(
         "--model",
         type=str,
         default="Qwen/Qwen3-4B",
@@ -502,6 +613,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         model=args.model,
         base_url=args.base_url,
         api_key=args.api_key,
+        stratified=args.stratified,
+        max_turns_override=args.max_turns,
+        max_tokens=args.max_tokens,
     )
 
     if args.output is not None:
