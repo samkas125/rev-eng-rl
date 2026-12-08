@@ -29,6 +29,7 @@ from bytecode_arch.gen import (
     compile_clean_program,
     compile_to_ir,
     eval_clean_program,
+    generate_task,
     lower_ir_to_program,
     synthesize_spec_recovery,
     synthesize_trigger_synthesis,
@@ -298,3 +299,51 @@ def test_z3_trigger_synthesis_satisfiability() -> None:
         solver2.add(v == z3.BitVecVal(w ^ 1, 32))
     solver2.add(z3_out == z3.BitVecVal(0, 32))
     assert solver2.check() == z3.sat
+
+
+def test_easy_tier0_calibration_and_r5_zero_base() -> None:
+    insn_counts: list[int] = []
+    for episode_id in range(20):
+        task = generate_task("eval_id", "easy", episode_id)
+        n_insns = len(task.program.instructions)
+        insn_counts.append(n_insns)
+        assert n_insns <= 45, f"easy task {episode_id} too long: {n_insns} insns"
+
+        if task.witness is not None:
+            assert all(1 <= w < (1 << 10) for w in task.witness)
+        if task.mode == "spec_recovery":
+            assert task.clean_if_count == 0
+
+        # Verify clean IR uses only R0..R5 (leaving R6, R7 untouched) and R5 only written once at entry
+        clean_ir = compile_to_ir(task.clean_program)
+        r5_writes = 0
+        for blk in clean_ir.blocks.values():
+            for insn in blk.insns:
+                if insn.op == Opcode.MOV:
+                    assert insn.a < 6 and insn.b < 6
+                    if insn.a == 5:
+                        r5_writes += 1
+                elif insn.op == Opcode.LOADI:
+                    assert insn.a < 6
+                    if insn.a == 5:
+                        r5_writes += 1
+                elif insn.op == Opcode.LOAD:
+                    assert insn.a < 5 and insn.b == 5
+                elif insn.op == Opcode.STORE:
+                    assert insn.a == 5 and insn.c < 6
+                elif insn.op in {
+                    Opcode.ADD,
+                    Opcode.SUB,
+                    Opcode.MUL,
+                    Opcode.MOD,
+                    Opcode.XOR,
+                    Opcode.AND,
+                    Opcode.OR,
+                    Opcode.SHL,
+                    Opcode.SHR,
+                }:
+                    assert insn.a < 5 and insn.b < 5 and insn.c < 5
+        assert r5_writes == 1
+
+    mean_insns = sum(insn_counts) / len(insn_counts)
+    assert mean_insns <= 28.0, f"easy mean insns {mean_insns:.2f} > 28"

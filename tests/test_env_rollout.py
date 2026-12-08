@@ -124,6 +124,37 @@ def test_protocol_parse_and_format() -> None:
     assert resp == '<tool_response>{"ok":true}</tool_response>'
 
 
+def test_system_prompt_one_shot_example_parses_cleanly() -> None:
+    """SYSTEM_PROMPT stays concise and its embedded 1-shot example turns parse via parse_action."""
+    assert len(SYSTEM_PROMPT) < 3500
+    assert (
+        "Do NOT wrap <tool_call> in markdown code fences (` ``` `). "
+        "Emit raw <think>...</think> and <tool_call>...</tool_call> tags only."
+    ) in SYSTEM_PROMPT
+
+    _, example_section = SYSTEM_PROMPT.split("Example", 1)
+    turns = re.findall(
+        r"<think>.*?</think>\s*<tool_call>.*?</tool_call>",
+        example_section,
+        flags=re.DOTALL,
+    )
+    assert len(turns) == 2
+
+    parsed_probe = parse_action(turns[0])
+    assert parsed_probe.error is None
+    assert parsed_probe.think
+    assert parsed_probe.tool == "run_vm"
+    assert parsed_probe.args == {"inputs": [0, 1]}
+
+    parsed_submit = parse_action(turns[1])
+    assert parsed_submit.error is None
+    assert parsed_submit.think
+    assert parsed_submit.tool == "submit_solution"
+    assert parsed_submit.args == {
+        "code": "def solve(x0, x1):\n    return (x0 + x1) & 0xFFFFFFFF"
+    }
+
+
 @pytest.mark.parametrize("tier", ["easy", "medium", "hard", "ood_depth", "ood_combo"])
 @pytest.mark.parametrize("mode", ["spec_recovery", "trigger_synthesis"])
 def test_oracle_rollout_all_tools_modes_and_tiers(tier: str, mode: str) -> None:

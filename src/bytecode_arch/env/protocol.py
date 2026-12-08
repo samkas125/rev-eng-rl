@@ -48,7 +48,16 @@ On every turn, emit your reasoning inside <think>...</think> followed by exactly
    - Execute ArchVM and record watched registers upon arriving at `pc` before executing `pc` (max 8 hits). Consumes 1 dynamic probe.
 4. {"tool": "submit_solution", "args": {"code": "def solve(...): ..."}}  (for spec_recovery)
    {"tool": "submit_solution", "args": {"inputs": [int, ...]}}             (for trigger_synthesis)
-   - Submit final solution and end the episode. For spec_recovery, `solve` may use pure integer arithmetic, bitwise ops, `min`/`max`/`abs`, `if`/`else`, and bounded `for ... in range(<=8)` (no imports, dicts, lists, or subscripts)."""
+   - Submit final solution and end the episode. For spec_recovery, `solve` may use pure integer arithmetic, bitwise ops, `min`/`max`/`abs`, `if`/`else`, and bounded `for ... in range(<=8)` (no imports, dicts, lists, or subscripts).
+Do NOT wrap <tool_call> in markdown code fences (` ``` `). Emit raw <think>...</think> and <tool_call>...</tool_call> tags only.
+
+Example (2-turn spec_recovery):
+Turn 1:
+<think>Disassembly computes (x0 + x1) & 0xFFFFFFFF; probe [0, 1] to confirm.</think>
+<tool_call>{"tool": "run_vm", "args": {"inputs": [0, 1]}}</tool_call>
+Turn 2:
+<think>Probe returned r0=1, matching (x0 + x1) & 0xFFFFFFFF. Submitting solve.</think>
+<tool_call>{"tool": "submit_solution", "args": {"code": "def solve(x0, x1):\\n    return (x0 + x1) & 0xFFFFFFFF"}}</tool_call>"""
 
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 _TOOL_CALL_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)

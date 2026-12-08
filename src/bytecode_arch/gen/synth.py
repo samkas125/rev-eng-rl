@@ -38,6 +38,7 @@ _MASK_CONSTS: tuple[int, ...] = (
 )
 
 _ODD_MUL_CONSTS: tuple[int, ...] = (3, 5, 7, 9, 11, 13, 15, 17, 29, 31, 37, 65, 131, 251)
+_SMALL_ODD_MUL_CONSTS: tuple[int, ...] = (3, 5, 7)
 
 
 def _sample_const(rng: np.random.Generator, allow_zero: bool = False) -> Const:
@@ -175,6 +176,7 @@ def synthesize_spec_recovery(
     arity: int,
     depth: int,
     allow_loop: bool = False,
+    allow_branch: bool = True,
 ) -> CleanProgram:
     """Synthesize a non-degenerate Mode A (`spec_recovery`) CleanProgram."""
     if not (1 <= arity <= 4):
@@ -189,7 +191,9 @@ def synthesize_spec_recovery(
         let_idx = 0
 
         # Ensure every input variable participates in initial local computations
-        n_initial_lets = max(arity, min(depth + 1, 5))
+        n_initial_lets = (
+            max(arity, min(depth + 1, 5)) if allow_branch else max(1, min(arity, 2))
+        )
         for k in range(n_initial_lets):
             name = f"v{let_idx}"
             let_idx += 1
@@ -204,7 +208,7 @@ def synthesize_spec_recovery(
                 expr = BinOp(op, primary, _sample_const(rng, allow_zero=False))
             else:
                 expr = BinOp(op, primary, partner)
-            if depth >= 3 and rng.random() < 0.6:
+            if allow_branch and depth >= 3 and rng.random() < 0.6:
                 expr = BinOp(
                     ("add", "xor", "sub", "shl", "shr")[int(rng.integers(0, 5))],
                     expr,
@@ -240,7 +244,7 @@ def synthesize_spec_recovery(
             all_atoms = var_atoms + local_atoms
 
         # Optional conditional branch
-        use_branch = depth >= 2 and (rng.random() < 0.8 or depth >= 3)
+        use_branch = allow_branch and depth >= 2 and (rng.random() < 0.8 or depth >= 3)
         early_return_branch = use_branch and rng.random() < 0.4
         if use_branch:
             cond = _sample_cond(rng, all_atoms)
@@ -275,11 +279,22 @@ def synthesize_spec_recovery(
                 all_atoms = var_atoms + local_atoms
 
         if not early_return_branch:
-            # Build final return expression incorporating the latest locals & all vars
-            acc_expr: Expr = local_atoms[-1]
-            for v in var_atoms:
-                mix_op = ("add", "xor", "sub")[int(rng.integers(0, 3))]
-                acc_expr = BinOp(mix_op, acc_expr, v)
+            if not allow_branch:
+                rhs_atom = local_atoms[1] if len(local_atoms) >= 2 else var_atoms[0]
+                acc_expr: Expr = BinOp(
+                    ("add", "xor", "sub")[int(rng.integers(0, 3))],
+                    local_atoms[0],
+                    rhs_atom,
+                )
+                for v in var_atoms[2:]:
+                    mix_op = ("add", "xor", "sub")[int(rng.integers(0, 3))]
+                    acc_expr = BinOp(mix_op, acc_expr, v)
+            else:
+                # Build final return expression incorporating the latest locals & all vars
+                acc_expr = local_atoms[-1]
+                for v in var_atoms:
+                    mix_op = ("add", "xor", "sub")[int(rng.integers(0, 3))]
+                    acc_expr = BinOp(mix_op, acc_expr, v)
             if allow_loop and LocalVar("acc") in local_atoms:
                 acc_expr = BinOp("xor", acc_expr, LocalVar("acc"))
             stmts.append(ReturnStmt(acc_expr))
@@ -306,6 +321,7 @@ def _sample_trigger_constraint_expr(
     primary_var: Var,
     arity: int,
     expr_depth: int,
+    invertible_only: bool = False,
 ) -> Expr:
     """Build an informative constraint expression g_j(x) rooted in primary_var."""
     cur: Expr = primary_var
@@ -317,11 +333,15 @@ def _sample_trigger_constraint_expr(
         cur = BinOp(mix_op, cur, other)
 
     for _ in range(expr_depth):
-        op = ("add", "sub", "mul", "xor", "and", "or", "shl", "shr")[int(rng.integers(0, 8))]
+        if invertible_only:
+            op = ("add", "sub", "mul", "xor")[int(rng.integers(0, 4))]
+        else:
+            op = ("add", "sub", "mul", "xor", "and", "or", "shl", "shr")[int(rng.integers(0, 8))]
         if op in ("shl", "shr"):
             rhs: Expr = Const(int(rng.integers(1, 6)))
         elif op == "mul":
-            rhs = Const(int(_ODD_MUL_CONSTS[int(rng.integers(0, len(_ODD_MUL_CONSTS)))]))
+            mul_pool = _SMALL_ODD_MUL_CONSTS if invertible_only else _ODD_MUL_CONSTS
+            rhs = Const(int(mul_pool[int(rng.integers(0, len(mul_pool)))]))
         elif op == "and":
             rhs = Const(int((0xFFFF, 0xFFF0, 0xFF0F, 0x7FFF)[int(rng.integers(0, 4))]))
         elif op == "or":
@@ -350,16 +370,20 @@ def synthesize_trigger_synthesis(
         raise ValueError(f"witness_bits must be in 1..32, got {witness_bits}")
 
     hi = 1 << witness_bits
-    if depth <= 2:
-        m = 2
-    elif depth <= 4:
-        m = 3
+    invertible_only = depth == 1
+    if depth == 1:
+        m = max(1, min(2, arity))
+        expr_depth = 1
     else:
-        m = 4
-    # Ensure enough constraints when arity == 4
-    m = max(m, min(4, arity))
-
-    expr_depth = min(3, max(1, depth - 1))
+        if depth <= 2:
+            m = 2
+        elif depth <= 4:
+            m = 3
+        else:
+            m = 4
+        # Ensure enough constraints when arity == 4
+        m = max(m, min(4, arity))
+        expr_depth = min(3, max(1, depth - 1))
 
     for _ in range(100):
         witness = tuple(int(rng.integers(1, hi, dtype=np.uint64)) for _ in range(arity))
@@ -372,7 +396,13 @@ def synthesize_trigger_synthesis(
 
         constraints: list[tuple[Expr, int]] = []
         for idx in var_indices:
-            g = _sample_trigger_constraint_expr(rng, Var(idx), arity, expr_depth)
+            g = _sample_trigger_constraint_expr(
+                rng,
+                Var(idx),
+                arity,
+                expr_depth,
+                invertible_only=invertible_only,
+            )
             target = eval_expr(g, witness)
             constraints.append((g, target))
 

@@ -25,7 +25,8 @@ from bytecode_arch.gen.ast_nodes import (
 from bytecode_arch.vm.isa import MASK32, Instruction, Opcode, Program
 
 COMPILER_MEM_LIMIT: int = 32  # MEM[0..31] for compiler; MEM[32..63] reserved for obfuscation
-EXPR_REGS: tuple[int, ...] = (0, 1, 2, 3, 4, 5)  # R0..R5; keep R6, R7 free
+EXPR_REGS: tuple[int, ...] = (0, 1, 2, 3, 4)  # R0..R4; R5 = zero base, keep R6, R7 free
+ZERO_BASE_REG: int = 5
 
 _BINOP_TO_OPCODE: dict[str, Opcode] = {
     "add": Opcode.ADD,
@@ -164,7 +165,7 @@ class _CompilerState:
         self.blocks[label] = BasicBlock(label=label, insns=insns, term=term, is_dead=False)
 
     def compile_expr(self, expr: Expr, avail: Sequence[int], insns: list[IRInsn]) -> int:
-        """Compile expr into avail[0] using only registers in avail (R0..R5)."""
+        """Compile expr into avail[0] using only avail (R0..R4); R5 is read-only zero base."""
         dst = avail[0]
         if isinstance(expr, Const):
             insns.append(IRInsn(Opcode.LOADI, dst, expr.val & MASK32, 0))
@@ -172,15 +173,13 @@ class _CompilerState:
         if isinstance(expr, Var):
             if expr.idx >= self.arity:
                 raise ValueError(f"Var({expr.idx}) out of bounds for arity {self.arity}")
-            insns.append(IRInsn(Opcode.LOADI, dst, 0, 0))
-            insns.append(IRInsn(Opcode.LOAD, dst, dst, expr.idx))
+            insns.append(IRInsn(Opcode.LOAD, dst, ZERO_BASE_REG, expr.idx))
             return dst
         if isinstance(expr, LocalVar):
             if expr.name not in self.local_slots:
                 raise KeyError(f"Undefined local variable {expr.name!r}")
             slot = self.local_slots[expr.name]
-            insns.append(IRInsn(Opcode.LOADI, dst, 0, 0))
-            insns.append(IRInsn(Opcode.LOAD, dst, dst, slot))
+            insns.append(IRInsn(Opcode.LOAD, dst, ZERO_BASE_REG, slot))
             return dst
         if isinstance(expr, BinOp):
             alu_op = _BINOP_TO_OPCODE[expr.op]
@@ -194,11 +193,9 @@ class _CompilerState:
             r0, r1 = avail[0], avail[1]
             self.compile_expr(expr.left, (r0, r1), insns)
             spill_slot = self.alloc_spill()
-            insns.append(IRInsn(Opcode.LOADI, r1, 0, 0))
-            insns.append(IRInsn(Opcode.STORE, r1, spill_slot, r0))
+            insns.append(IRInsn(Opcode.STORE, ZERO_BASE_REG, spill_slot, r0))
             self.compile_expr(expr.right, (r0, r1), insns)
-            insns.append(IRInsn(Opcode.LOADI, r1, 0, 0))
-            insns.append(IRInsn(Opcode.LOAD, r1, r1, spill_slot))
+            insns.append(IRInsn(Opcode.LOAD, r1, ZERO_BASE_REG, spill_slot))
             self.free_spill(spill_slot)
             # left is in r1, right is in r0
             insns.append(IRInsn(alu_op, r0, r1, r0))
@@ -241,8 +238,7 @@ class _CompilerState:
             if isinstance(stmt, Let):
                 slot = self.alloc_local(stmt.name)
                 self.compile_expr(stmt.expr, EXPR_REGS, cur_insns)
-                cur_insns.append(IRInsn(Opcode.LOADI, 1, 0, 0))
-                cur_insns.append(IRInsn(Opcode.STORE, 1, slot, 0))
+                cur_insns.append(IRInsn(Opcode.STORE, ZERO_BASE_REG, slot, 0))
             elif isinstance(stmt, ReturnStmt):
                 self.compile_expr(stmt.expr, EXPR_REGS, cur_insns)
                 self.finish_block(cur_label, cur_insns, IRHalt(0))
@@ -290,14 +286,11 @@ class _CompilerState:
                 body_lbl = self.fresh_label("loop_body")
                 exit_lbl = self.fresh_label("loop_exit")
 
-                cur_insns.append(IRInsn(Opcode.LOADI, 0, 0, 0))
-                cur_insns.append(IRInsn(Opcode.LOADI, 1, 0, 0))
-                cur_insns.append(IRInsn(Opcode.STORE, 1, slot, 0))
+                cur_insns.append(IRInsn(Opcode.STORE, ZERO_BASE_REG, slot, ZERO_BASE_REG))
                 self.finish_block(cur_label, cur_insns, IRJump(hdr_lbl))
 
                 hdr_insns = [
-                    IRInsn(Opcode.LOADI, 0, 0, 0),
-                    IRInsn(Opcode.LOAD, 0, 0, slot),
+                    IRInsn(Opcode.LOAD, 0, ZERO_BASE_REG, slot),
                     IRInsn(Opcode.LOADI, 1, stmt.count & MASK32, 0),
                 ]
                 self.finish_block(hdr_lbl, hdr_insns, IRBranchLT(0, 1, body_lbl, exit_lbl))
@@ -306,12 +299,10 @@ class _CompilerState:
                 if body_end is not None:
                     body_insns.extend(
                         [
-                            IRInsn(Opcode.LOADI, 0, 0, 0),
-                            IRInsn(Opcode.LOAD, 0, 0, slot),
+                            IRInsn(Opcode.LOAD, 0, ZERO_BASE_REG, slot),
                             IRInsn(Opcode.LOADI, 1, 1, 0),
                             IRInsn(Opcode.ADD, 0, 0, 1),
-                            IRInsn(Opcode.LOADI, 1, 0, 0),
-                            IRInsn(Opcode.STORE, 1, slot, 0),
+                            IRInsn(Opcode.STORE, ZERO_BASE_REG, slot, 0),
                         ]
                     )
                     self.finish_block(body_end, body_insns, IRJump(hdr_lbl))
@@ -329,9 +320,9 @@ def compile_to_ir(prog: CleanProgram) -> IRProgram:
     state = _CompilerState(prog.arity)
     entry_label = state.fresh_label("entry")
 
-    entry_insns: list[IRInsn] = [IRInsn(Opcode.LOADI, 5, 0, 0)]
+    entry_insns: list[IRInsn] = [IRInsn(Opcode.LOADI, ZERO_BASE_REG, 0, 0)]
     for i in range(prog.arity):
-        entry_insns.append(IRInsn(Opcode.STORE, 5, i, i))
+        entry_insns.append(IRInsn(Opcode.STORE, ZERO_BASE_REG, i, i))
 
     end_label, end_insns = state.compile_stmts(prog.stmts, entry_label, entry_insns)
     if end_label is not None:

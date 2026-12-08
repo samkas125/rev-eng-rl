@@ -44,19 +44,21 @@ class TierConfig:
     allow_loop: bool
     witness_bits: int
     pass_pool: tuple[str, ...]
+    allow_branch: bool = True
 
 
 TIER_CONFIGS: dict[str, TierConfig] = {
     "easy": TierConfig(
         name="easy",
         arity_range=(1, 2),
-        depth_range=(2, 3),
+        depth_range=(1, 2),
         probe_budget=6,
         max_disasm=4,
         max_turns=10,
         max_steps=512,
         allow_loop=False,
-        witness_bits=16,
+        allow_branch=False,
+        witness_bits=10,
         pass_pool=("reg_rename", "dead_code"),
     ),
     "medium": TierConfig(
@@ -292,6 +294,7 @@ def generate_task(
                 arity=arity,
                 depth=depth,
                 allow_loop=cfg.allow_loop,
+                allow_branch=cfg.allow_branch,
             )
         else:
             clean_prog = synthesize_trigger_synthesis(
