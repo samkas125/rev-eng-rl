@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bytecode-archaeology-rl"
+version = "0.1.0"
+description = "Black-Box Bytecode Archaeology: Multi-Turn RLVR Environment for Reverse-Engineering Obfuscated VM Bytecode"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "z3-solver>=4.12",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+rl = [
+    "datasets>=2.18",
+    "openai>=1.30",
+]
+
+[project.scripts]
+bytecode-build-datasets = "bytecode_arch.eval.build_datasets:main"
+bytecode-eval = "bytecode_arch.eval.run_eval:main"
+bytecode-analyze = "bytecode_arch.eval.analyze:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
